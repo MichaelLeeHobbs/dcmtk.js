@@ -11,19 +11,19 @@
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 import type { Result } from '../types';
-import { ok, err, assertUnreachable } from '../types';
+import { ok, err } from '../types';
 import { DEFAULT_TIMEOUT_MS } from '../constants';
 import { isValidAETitle } from '../patterns';
 import { createValidationError } from '../tools/_toolError';
 import { storescu, PROPOSED_TS_VALUES } from '../tools/storescu';
 import type { ProposedTransferSyntaxValue } from '../tools/storescu';
-import { SenderHealth } from './types';
+import { SenderEngine } from './SenderEngine';
+import type { SendExecutor } from './SenderEngine';
 import type {
     DicomSenderOptions,
     SendOptions,
     SendResult,
     SenderStatus,
-    SenderHealthValue,
     SenderSendCompleteData,
     SenderSendFailedData,
     SenderHealthChangedData,
@@ -42,13 +42,6 @@ const DEFAULT_RETRY_DELAY_MS = 1000;
 const DEFAULT_BUCKET_FLUSH_MS = 5000;
 const DEFAULT_MAX_BUCKET_SIZE = 50;
 const MAX_ASSOCIATIONS_LIMIT = 64;
-
-/** Consecutive failures needed to transition HEALTHY → DEGRADED. */
-const DEGRADE_THRESHOLD = 3;
-/** Consecutive failures needed to transition → DOWN. */
-const DOWN_THRESHOLD = 10;
-/** Consecutive successes needed to recover from degraded/down state. */
-const RECOVERY_THRESHOLD = 3;
 
 // ---------------------------------------------------------------------------
 // Zod validation schema
@@ -86,25 +79,8 @@ const DicomSenderOptionsSchema = z
 // Internal types
 // ---------------------------------------------------------------------------
 
-/** Resolve/reject callbacks for a queued send. */
-interface QueueEntry {
-    readonly files: readonly string[];
-    readonly timeoutMs: number;
-    readonly maxRetries: number;
-    readonly calledAETitle: string | undefined;
-    readonly callingAETitle: string | undefined;
-    readonly required: boolean | undefined;
-    readonly proposedTransferSyntax: ProposedTransferSyntaxValue | readonly ProposedTransferSyntaxValue[] | undefined;
-    readonly combineProposedTransferSyntaxes: boolean | undefined;
-    readonly resolve: (result: Result<SendResult>) => void;
-}
-
-/** A bucket entry associates files with the promise callbacks of all senders who contributed. */
-interface BucketEntry {
-    readonly files: readonly string[];
-    readonly resolve: (result: Result<SendResult>) => void;
-    readonly timeoutMs: number;
-    readonly maxRetries: number;
+/** storescu-specific parameters that vary per send. */
+interface StorescuParams {
     readonly calledAETitle: string | undefined;
     readonly callingAETitle: string | undefined;
     readonly required: boolean | undefined;
@@ -112,43 +88,52 @@ interface BucketEntry {
     readonly combineProposedTransferSyntaxes: boolean | undefined;
 }
 
-/** Output captured from the last storescu call in an attempt loop. */
-interface StorescuOutput {
-    readonly stdout: string;
-    readonly stderr: string;
+// ---------------------------------------------------------------------------
+// Executor factory
+// ---------------------------------------------------------------------------
+
+/** Creates a SendExecutor that calls storescu with the instance-level options. */
+function createStorescuExecutor(options: DicomSenderOptions): SendExecutor<StorescuParams> {
+    return async (files, timeoutMs, params, signal) => {
+        const result = await storescu({
+            host: options.host,
+            port: options.port,
+            files: [...files],
+            calledAETitle: params.calledAETitle ?? options.calledAETitle,
+            callingAETitle: params.callingAETitle ?? options.callingAETitle,
+            proposedTransferSyntax: params.proposedTransferSyntax ?? options.proposedTransferSyntax,
+            combineProposedTransferSyntaxes: params.combineProposedTransferSyntaxes ?? options.combineProposedTransferSyntaxes,
+            maxPduReceive: options.maxPduReceive,
+            maxPduSend: options.maxPduSend,
+            associationTimeout: options.associationTimeout,
+            acseTimeout: options.acseTimeout,
+            dimseTimeout: options.dimseTimeout,
+            noHostnameLookup: options.noHostnameLookup,
+            verbosity: options.verbosity,
+            required: params.required ?? options.required,
+            timeoutMs,
+            signal,
+        });
+        if (!result.ok) return err(result.error);
+        return ok({ stdout: result.value.stdout, stderr: result.value.stderr });
+    };
 }
 
-/** Result of attemptSend: undefined on success (already handled), or error + output on failure. */
-interface AttemptFailure {
-    readonly error: Error;
-    readonly output: StorescuOutput;
-}
+// ---------------------------------------------------------------------------
+// Config resolver
+// ---------------------------------------------------------------------------
 
-/** Internal parameters extracted from SendOptions for queue/bucket dispatch. */
-interface SendParams {
-    readonly timeoutMs: number;
-    readonly maxRetries: number;
-    readonly calledAETitle: string | undefined;
-    readonly callingAETitle: string | undefined;
-    readonly required: boolean | undefined;
-    readonly proposedTransferSyntax: ProposedTransferSyntaxValue | readonly ProposedTransferSyntaxValue[] | undefined;
-    readonly combineProposedTransferSyntaxes: boolean | undefined;
-}
-
-/** Resolved configuration with defaults applied. */
-interface ResolvedConfig {
-    readonly mode: 'single' | 'multiple' | 'bucket';
-    readonly configuredMaxAssociations: number;
-    readonly maxQueueLength: number;
-    readonly defaultTimeoutMs: number;
-    readonly defaultMaxRetries: number;
-    readonly retryDelayMs: number;
-    readonly bucketFlushMs: number;
-    readonly maxBucketSize: number;
-}
-
-/** Resolves user options into concrete configuration. */
-function resolveConfig(options: DicomSenderOptions): ResolvedConfig {
+/** Resolves user options into engine configuration values. */
+function resolveConfig(options: DicomSenderOptions): {
+    mode: 'single' | 'multiple' | 'bucket';
+    configuredMaxAssociations: number;
+    maxQueueLength: number;
+    defaultTimeoutMs: number;
+    defaultMaxRetries: number;
+    retryDelayMs: number;
+    bucketFlushMs: number;
+    maxBucketSize: number;
+} {
     const mode = options.mode ?? 'multiple';
     const rawMax = options.maxAssociations ?? DEFAULT_MAX_ASSOCIATIONS;
     return {
@@ -195,54 +180,25 @@ function resolveConfig(options: DicomSenderOptions): ResolvedConfig {
  * ```
  */
 class DicomSender extends EventEmitter<DicomSenderEventMap> {
-    private readonly options: DicomSenderOptions;
-    private readonly mode: 'single' | 'multiple' | 'bucket';
-    private readonly configuredMaxAssociations: number;
-    private readonly maxQueueLength: number;
+    private readonly engine: SenderEngine<StorescuParams>;
     private readonly defaultTimeoutMs: number;
     private readonly defaultMaxRetries: number;
-    private readonly retryDelayMs: number;
-    private readonly bucketFlushMs: number;
-    private readonly maxBucketSize: number;
-
-    // Queue and concurrency state
-    private readonly queue: QueueEntry[] = [];
-    private activeAssociations = 0;
-    private isStopped = false;
-
-    // Backpressure state
-    private health: SenderHealthValue = SenderHealth.HEALTHY;
-    private effectiveMaxAssociations: number;
-    private consecutiveFailures = 0;
-    private consecutiveSuccesses = 0;
-
-    // Bucket state (bucket mode only)
-    private currentBucket: BucketEntry[] = [];
-    private bucketTimer: ReturnType<typeof setTimeout> | undefined;
-
-    // AbortSignal
+    private readonly signal: AbortSignal | undefined;
     private abortHandler: (() => void) | undefined;
 
-    private constructor(options: DicomSenderOptions) {
+    private constructor(engine: SenderEngine<StorescuParams>, cfg: ReturnType<typeof resolveConfig>, signal: AbortSignal | undefined) {
         super();
         this.setMaxListeners(20);
         this.on('error', () => {
             /* prevent Node.js uncaught exception on unhandled 'error' */
         });
-        this.options = options;
-        const cfg = resolveConfig(options);
-        this.mode = cfg.mode;
-        this.configuredMaxAssociations = cfg.configuredMaxAssociations;
-        this.effectiveMaxAssociations = cfg.configuredMaxAssociations;
-        this.maxQueueLength = cfg.maxQueueLength;
+        this.engine = engine;
         this.defaultTimeoutMs = cfg.defaultTimeoutMs;
         this.defaultMaxRetries = cfg.defaultMaxRetries;
-        this.retryDelayMs = cfg.retryDelayMs;
-        this.bucketFlushMs = cfg.bucketFlushMs;
-        this.maxBucketSize = cfg.maxBucketSize;
+        this.signal = signal;
 
-        if (options.signal !== undefined) {
-            this.wireAbortSignal(options.signal);
+        if (signal !== undefined) {
+            this.wireAbortSignal(signal);
         }
     }
 
@@ -261,7 +217,32 @@ class DicomSender extends EventEmitter<DicomSenderEventMap> {
         if (!validation.success) {
             return err(createValidationError('DicomSender', validation.error));
         }
-        return ok(new DicomSender(options));
+
+        const cfg = resolveConfig(options);
+        const senderRef: { current: DicomSender | undefined } = { current: undefined };
+        const engine = new SenderEngine<StorescuParams>({
+            ...cfg,
+            executor: createStorescuExecutor(options),
+            signal: options.signal,
+            senderName: 'DicomSender',
+            emitters: {
+                emitSendComplete: (data): void => {
+                    senderRef.current!.emit('SEND_COMPLETE', data);
+                },
+                emitSendFailed: (data): void => {
+                    senderRef.current!.emit('SEND_FAILED', data);
+                },
+                emitHealthChanged: (data): void => {
+                    senderRef.current!.emit('HEALTH_CHANGED', data);
+                },
+                emitBucketFlushed: (data): void => {
+                    senderRef.current!.emit('BUCKET_FLUSHED', data);
+                },
+            },
+        });
+        const sender = new DicomSender(engine, cfg, options.signal);
+        senderRef.current = sender;
+        return ok(sender);
     }
 
     /**
@@ -280,40 +261,10 @@ class DicomSender extends EventEmitter<DicomSenderEventMap> {
      * @returns A Result containing the send result or an error
      */
     send(files: readonly string[], options?: SendOptions): Promise<Result<SendResult>> {
-        if (this.isStopped) {
-            return Promise.resolve(err(new Error('DicomSender: sender is stopped')));
-        }
-        if (files.length === 0) {
-            return Promise.resolve(err(new Error('DicomSender: no files provided')));
-        }
-
-        return this.dispatchSend(files, this.buildSendParams(options));
-    }
-
-    /** Builds SendParams from per-send options, applying instance defaults. */
-    private buildSendParams(options?: SendOptions): SendParams {
-        return {
-            timeoutMs: options?.timeoutMs ?? this.defaultTimeoutMs,
-            maxRetries: options?.maxRetries ?? this.defaultMaxRetries,
-            calledAETitle: options?.calledAETitle,
-            callingAETitle: options?.callingAETitle,
-            required: options?.required,
-            proposedTransferSyntax: options?.proposedTransferSyntax,
-            combineProposedTransferSyntaxes: options?.combineProposedTransferSyntaxes,
-        };
-    }
-
-    /** Dispatches a send to the appropriate mode handler. */
-    private dispatchSend(files: readonly string[], params: SendParams): Promise<Result<SendResult>> {
-        switch (this.mode) {
-            case 'single':
-            case 'multiple':
-                return this.enqueueSend(files, params);
-            case 'bucket':
-                return this.enqueueBucket(files, params);
-            default:
-                assertUnreachable(this.mode);
-        }
+        const params = buildStorescuParams(options);
+        const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
+        const maxRetries = options?.maxRetries ?? this.defaultMaxRetries;
+        return this.engine.send(files, timeoutMs, maxRetries, params);
     }
 
     /**
@@ -321,10 +272,7 @@ class DicomSender extends EventEmitter<DicomSenderEventMap> {
      * In single/multiple mode this is a no-op.
      */
     flush(): void {
-        if (this.mode !== 'bucket') return;
-        if (this.currentBucket.length === 0) return;
-        this.clearBucketTimer();
-        this.flushBucketInternal('timer');
+        this.engine.flush();
     }
 
     /**
@@ -332,31 +280,15 @@ class DicomSender extends EventEmitter<DicomSenderEventMap> {
      * waits for active associations to complete.
      */
     async stop(): Promise<void> {
-        if (this.isStopped) return;
-        this.isStopped = true;
-
-        if (this.options.signal !== undefined && this.abortHandler !== undefined) {
-            this.options.signal.removeEventListener('abort', this.abortHandler);
+        if (this.signal !== undefined && this.abortHandler !== undefined) {
+            this.signal.removeEventListener('abort', this.abortHandler);
         }
-
-        this.clearBucketTimer();
-        this.rejectBucket('DicomSender: sender stopped');
-        this.rejectQueue('DicomSender: sender stopped');
-
-        await this.waitForActive();
+        await this.engine.stop();
     }
 
     /** Current sender status. */
     get status(): SenderStatus {
-        return {
-            health: this.health,
-            activeAssociations: this.activeAssociations,
-            effectiveMaxAssociations: this.effectiveMaxAssociations,
-            queueLength: this.queue.length,
-            consecutiveFailures: this.consecutiveFailures,
-            consecutiveSuccesses: this.consecutiveSuccesses,
-            stopped: this.isStopped,
-        };
+        return this.engine.status;
     }
 
     // -----------------------------------------------------------------------
@@ -415,353 +347,6 @@ class DicomSender extends EventEmitter<DicomSenderEventMap> {
     }
 
     // -----------------------------------------------------------------------
-    // Single/Multiple mode: queue-based dispatch
-    // -----------------------------------------------------------------------
-
-    /** Enqueues a send and dispatches immediately if capacity allows. */
-    private enqueueSend(files: readonly string[], params: SendParams): Promise<Result<SendResult>> {
-        return new Promise(resolve => {
-            const totalQueued = this.queue.length + this.currentBucket.length;
-            if (totalQueued >= this.maxQueueLength) {
-                resolve(err(new Error('DicomSender: queue full')));
-                return;
-            }
-
-            const entry: QueueEntry = {
-                files,
-                timeoutMs: params.timeoutMs,
-                maxRetries: params.maxRetries,
-                calledAETitle: params.calledAETitle,
-                callingAETitle: params.callingAETitle,
-                required: params.required,
-                proposedTransferSyntax: params.proposedTransferSyntax,
-                combineProposedTransferSyntaxes: params.combineProposedTransferSyntaxes,
-                resolve,
-            };
-
-            if (this.activeAssociations < this.effectiveMaxAssociations) {
-                void this.executeEntry(entry);
-            } else {
-                this.queue.push(entry);
-            }
-        });
-    }
-
-    /** Drains queued entries up to available capacity. */
-    private drainQueue(): void {
-        while (this.queue.length > 0 && this.activeAssociations < this.effectiveMaxAssociations) {
-            const entry = this.queue.shift();
-            /* v8 ignore next */
-            if (entry === undefined) break;
-            void this.executeEntry(entry);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Bucket mode: accumulate-then-flush
-    // -----------------------------------------------------------------------
-
-    /** Adds files to the current bucket and triggers flush if full. */
-    private enqueueBucket(files: readonly string[], params: SendParams): Promise<Result<SendResult>> {
-        return new Promise(resolve => {
-            const totalQueued = this.queue.length + this.currentBucket.length;
-            if (totalQueued >= this.maxQueueLength) {
-                resolve(err(new Error('DicomSender: queue full')));
-                return;
-            }
-
-            const { timeoutMs, maxRetries, calledAETitle, callingAETitle, required, proposedTransferSyntax, combineProposedTransferSyntaxes } = params;
-            this.currentBucket.push({
-                files,
-                resolve,
-                timeoutMs,
-                maxRetries,
-                calledAETitle,
-                callingAETitle,
-                required,
-                proposedTransferSyntax,
-                combineProposedTransferSyntaxes,
-            });
-
-            const totalFiles = this.countBucketFiles();
-            if (totalFiles >= this.maxBucketSize) {
-                this.clearBucketTimer();
-                void this.flushBucketInternal('maxSize');
-            } else {
-                this.resetBucketTimer();
-            }
-        });
-    }
-
-    /** Counts total files in the current bucket. */
-    private countBucketFiles(): number {
-        let count = 0;
-        for (let i = 0; i < this.currentBucket.length; i++) {
-            count += this.currentBucket[i]!.files.length;
-        }
-        return count;
-    }
-
-    /** Merges bucket entries into a single QueueEntry. */
-    private mergeBucketEntries(entries: readonly BucketEntry[]): QueueEntry {
-        const allFiles: string[] = [];
-        let timeoutMs = 0;
-        let maxRetries = 0;
-        for (let i = 0; i < entries.length; i++) {
-            for (let j = 0; j < entries[i]!.files.length; j++) {
-                allFiles.push(entries[i]!.files[j]!);
-            }
-            if (entries[i]!.timeoutMs > timeoutMs) timeoutMs = entries[i]!.timeoutMs;
-            if (entries[i]!.maxRetries > maxRetries) maxRetries = entries[i]!.maxRetries;
-        }
-        return {
-            files: allFiles,
-            timeoutMs,
-            maxRetries,
-            calledAETitle: entries[0]?.calledAETitle,
-            callingAETitle: entries[0]?.callingAETitle,
-            required: entries[0]?.required,
-            proposedTransferSyntax: entries[0]?.proposedTransferSyntax,
-            combineProposedTransferSyntaxes: entries[0]?.combineProposedTransferSyntaxes,
-            resolve: (result: Result<SendResult>): void => {
-                for (let i = 0; i < entries.length; i++) {
-                    entries[i]!.resolve(result);
-                }
-            },
-        };
-    }
-
-    /** Flushes the current bucket: combines all files, dispatches as one send. */
-    private flushBucketInternal(reason: 'timer' | 'maxSize'): void {
-        if (this.currentBucket.length === 0) return;
-
-        const entries = [...this.currentBucket];
-        this.currentBucket = [];
-
-        const bucketEntry = this.mergeBucketEntries(entries);
-        this.emit('BUCKET_FLUSHED', { fileCount: bucketEntry.files.length, reason });
-
-        if (this.activeAssociations < this.effectiveMaxAssociations) {
-            void this.executeEntry(bucketEntry);
-        } else {
-            this.queue.push(bucketEntry);
-        }
-    }
-
-    /** Resets the bucket flush timer. */
-    private resetBucketTimer(): void {
-        this.clearBucketTimer();
-        this.bucketTimer = setTimeout(() => {
-            this.bucketTimer = undefined;
-            void this.flushBucketInternal('timer');
-        }, this.bucketFlushMs);
-    }
-
-    /** Clears the bucket flush timer. */
-    private clearBucketTimer(): void {
-        if (this.bucketTimer !== undefined) {
-            clearTimeout(this.bucketTimer);
-            this.bucketTimer = undefined;
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Core send execution with retry
-    // -----------------------------------------------------------------------
-
-    /** Executes a single queue entry: calls storescu with retry. */
-    private async executeEntry(entry: QueueEntry): Promise<void> {
-        this.activeAssociations++;
-        const startMs = Date.now();
-        const maxAttempts = entry.maxRetries + 1;
-        const failure = await this.attemptSend(entry, maxAttempts, startMs);
-
-        if (failure === undefined) return; // success already handled
-
-        this.activeAssociations--;
-        this.recordFailure();
-        this.emit('SEND_FAILED', {
-            files: entry.files,
-            error: failure.error,
-            attempts: maxAttempts,
-            stdout: failure.output.stdout,
-            stderr: failure.output.stderr,
-        });
-        entry.resolve(err(failure.error));
-        this.drainQueue();
-    }
-
-    /** Attempts storescu up to maxAttempts times. Returns undefined on success, or failure info. */
-    private async attemptSend(entry: QueueEntry, maxAttempts: number, startMs: number): Promise<AttemptFailure | undefined> {
-        let lastError: Error | undefined;
-        const lastOutput: StorescuOutput = { stdout: '', stderr: '' };
-
-        for (let attempt = 0; attempt < maxAttempts; attempt++) {
-            if (this.isStopped) {
-                this.activeAssociations--;
-                entry.resolve(err(new Error('DicomSender: sender stopped')));
-                return undefined;
-            }
-
-            const result = await this.callStorescu(entry);
-
-            if (result.ok) {
-                this.handleSendSuccess(entry, startMs, result.value);
-                return undefined;
-            }
-
-            lastError = result.error;
-            if (attempt < maxAttempts - 1) {
-                await delay(this.retryDelayMs * (attempt + 1));
-            }
-        }
-
-        return { error: lastError ?? new Error('DicomSender: send failed'), output: lastOutput };
-    }
-
-    /** Calls storescu with the configured options. */
-    private callStorescu(entry: QueueEntry): ReturnType<typeof storescu> {
-        return storescu({
-            host: this.options.host,
-            port: this.options.port,
-            files: [...entry.files],
-            calledAETitle: entry.calledAETitle ?? this.options.calledAETitle,
-            callingAETitle: entry.callingAETitle ?? this.options.callingAETitle,
-            proposedTransferSyntax: entry.proposedTransferSyntax ?? this.options.proposedTransferSyntax,
-            combineProposedTransferSyntaxes: entry.combineProposedTransferSyntaxes ?? this.options.combineProposedTransferSyntaxes,
-            maxPduReceive: this.options.maxPduReceive,
-            maxPduSend: this.options.maxPduSend,
-            associationTimeout: this.options.associationTimeout,
-            acseTimeout: this.options.acseTimeout,
-            dimseTimeout: this.options.dimseTimeout,
-            noHostnameLookup: this.options.noHostnameLookup,
-            verbosity: this.options.verbosity,
-            required: entry.required ?? this.options.required,
-            timeoutMs: entry.timeoutMs,
-            signal: this.options.signal,
-        });
-    }
-
-    /** Handles a successful send: updates state, emits event, resolves promise. */
-    private handleSendSuccess(entry: QueueEntry, startMs: number, output: { stdout: string; stderr: string }): void {
-        this.activeAssociations--;
-        const durationMs = Date.now() - startMs;
-        this.recordSuccess();
-        const data = { files: entry.files, fileCount: entry.files.length, durationMs, stdout: output.stdout, stderr: output.stderr };
-        this.emit('SEND_COMPLETE', data);
-        entry.resolve(ok(data));
-        this.drainQueue();
-    }
-
-    // -----------------------------------------------------------------------
-    // Backpressure state machine
-    // -----------------------------------------------------------------------
-
-    /** Records a successful send and adjusts health upward if needed. */
-    private recordSuccess(): void {
-        this.consecutiveFailures = 0;
-        this.consecutiveSuccesses++;
-
-        if (this.health === SenderHealth.HEALTHY) return;
-
-        if (this.consecutiveSuccesses >= RECOVERY_THRESHOLD) {
-            this.consecutiveSuccesses = 0;
-            const previousHealth = this.health;
-
-            if (this.health === SenderHealth.DOWN) {
-                // DOWN → DEGRADED: effectiveMax stays at 1
-                this.health = SenderHealth.DEGRADED;
-            } else {
-                // DEGRADED: double effectiveMax
-                this.effectiveMaxAssociations = Math.min(this.effectiveMaxAssociations * 2, this.configuredMaxAssociations);
-                if (this.effectiveMaxAssociations >= this.configuredMaxAssociations) {
-                    this.health = SenderHealth.HEALTHY;
-                }
-            }
-
-            this.emitHealthChanged(previousHealth);
-            this.drainQueue();
-        }
-    }
-
-    /** Records a failed send and adjusts health downward if needed. */
-    private recordFailure(): void {
-        this.consecutiveSuccesses = 0;
-        this.consecutiveFailures++;
-
-        const previousHealth = this.health;
-
-        if (this.consecutiveFailures >= DOWN_THRESHOLD) {
-            if (this.health !== SenderHealth.DOWN) {
-                this.health = SenderHealth.DOWN;
-                this.effectiveMaxAssociations = 1;
-                this.emitHealthChanged(previousHealth);
-            }
-        } else if (this.consecutiveFailures >= DEGRADE_THRESHOLD && this.consecutiveFailures % DEGRADE_THRESHOLD === 0) {
-            if (this.health === SenderHealth.HEALTHY) {
-                this.health = SenderHealth.DEGRADED;
-                this.effectiveMaxAssociations = Math.max(1, Math.floor(this.configuredMaxAssociations / 2));
-                this.emitHealthChanged(previousHealth);
-            } else if (this.health === SenderHealth.DEGRADED) {
-                const newMax = Math.max(1, Math.floor(this.effectiveMaxAssociations / 2));
-                if (newMax !== this.effectiveMaxAssociations) {
-                    this.effectiveMaxAssociations = newMax;
-                    this.emitHealthChanged(previousHealth);
-                }
-            }
-        }
-    }
-
-    /** Emits a HEALTH_CHANGED event. */
-    private emitHealthChanged(previousHealth: SenderHealthValue): void {
-        this.emit('HEALTH_CHANGED', {
-            previousHealth,
-            newHealth: this.health,
-            effectiveMaxAssociations: this.effectiveMaxAssociations,
-            consecutiveFailures: this.consecutiveFailures,
-        });
-    }
-
-    // -----------------------------------------------------------------------
-    // Lifecycle helpers
-    // -----------------------------------------------------------------------
-
-    /** Rejects all queued entries with the given message. */
-    private rejectQueue(message: string): void {
-        while (this.queue.length > 0) {
-            const entry = this.queue.shift();
-            /* v8 ignore next */
-            if (entry === undefined) break;
-            entry.resolve(err(new Error(message)));
-        }
-    }
-
-    /** Rejects all bucket entries with the given message. */
-    private rejectBucket(message: string): void {
-        while (this.currentBucket.length > 0) {
-            const entry = this.currentBucket.shift();
-            /* v8 ignore next */
-            if (entry === undefined) break;
-            entry.resolve(err(new Error(message)));
-        }
-    }
-
-    /** Waits for all active associations to complete. */
-    private waitForActive(): Promise<void> {
-        if (this.activeAssociations === 0) return Promise.resolve();
-        return new Promise(resolve => {
-            const check = (): void => {
-                if (this.activeAssociations === 0) {
-                    resolve();
-                } else {
-                    setTimeout(check, 50);
-                }
-            };
-            check();
-        });
-    }
-
-    // -----------------------------------------------------------------------
     // Abort signal
     // -----------------------------------------------------------------------
 
@@ -783,11 +368,15 @@ class DicomSender extends EventEmitter<DicomSenderEventMap> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** Promise-based delay. */
-function delay(ms: number): Promise<void> {
-    return new Promise(resolve => {
-        setTimeout(resolve, ms);
-    });
+/** Builds StorescuParams from per-send options. */
+function buildStorescuParams(options?: SendOptions): StorescuParams {
+    return {
+        calledAETitle: options?.calledAETitle,
+        callingAETitle: options?.callingAETitle,
+        required: options?.required,
+        proposedTransferSyntax: options?.proposedTransferSyntax,
+        combineProposedTransferSyntaxes: options?.combineProposedTransferSyntaxes,
+    };
 }
 
 export { DicomSender };
