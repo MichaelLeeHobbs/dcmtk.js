@@ -155,6 +155,23 @@ describe('DcmtkProcess', () => {
             const result = await proc.start();
 
             expect(result.ok).toBe(false);
+            if (!result.ok) expect(result.error.message).toBe('Process failed to start: BIND FAILED');
+        });
+
+        it('fails start() as soon as the process closes when stop() is called before the started line', async () => {
+            const proc = createProcess({
+                binary: process.execPath,
+                args: ['-e', 'console.log("booting");setTimeout(()=>console.log("READY"),3000);setTimeout(()=>{},5000)'],
+                ...ready,
+                startTimeoutMs: 5000,
+            });
+            proc.once('line', () => void proc.stop());
+            const startedAt = Date.now();
+
+            const result = await proc.start();
+
+            expect(result.ok).toBe(false);
+            expect(Date.now() - startedAt).toBeLessThan(2500);
         });
 
         it('fails start() when the process exits during the settle window', async () => {

@@ -111,7 +111,11 @@ describe.skipIf(!dcmtkAvailable)('DicomReceiver worker ports (#59)', () => {
     });
 
     it('moves a worker off a port another process already holds', async () => {
-        const foreign = net.createServer(socket => socket.destroy());
+        let foreignConnections = 0;
+        const foreign = net.createServer(socket => {
+            foreignConnections++;
+            socket.destroy();
+        });
         await new Promise<void>(res => foreign.listen(0, '0.0.0.0', () => res()));
         cleanups.push(() => new Promise<void>(res => foreign.close(() => res())));
         const address = foreign.address();
@@ -121,9 +125,11 @@ describe.skipIf(!dcmtkAvailable)('DicomReceiver worker ports (#59)', () => {
         const { receiver, seen, port } = await startReceiver(2, { port: address.port, count: 1 });
 
         expect(receiver.poolStatus.total).toBe(2);
-        for (let i = 0; i < 3; i++) expect(await sendOne(port)).toBe(true);
-        expect(await waitUntil(() => seen.files.length === 3)).toBe(true);
+        // Two at once, so both workers take one: a worker left on the foreign port would get one of them.
+        expect(await Promise.all([sendOne(port), sendOne(port)])).toEqual([true, true]);
+        expect(await waitUntil(() => seen.files.length === 2)).toBe(true);
         expect(seen.received.every(id => id.startsWith('assoc-'))).toBe(true);
+        expect(foreignConnections).toBe(0);
     });
 
     it('replaces a worker whose dcmrecv dies', async () => {

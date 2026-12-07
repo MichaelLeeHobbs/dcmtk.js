@@ -284,12 +284,12 @@ class DcmtkProcess extends EventEmitter<DcmtkProcessEventMap> {
         });
 
         child.on('close', (code: number | null) => {
-            const prevState = this.state;
             this.state = ProcessState.STOPPED;
             this.child = null;
             const reason = `Process exited with code ${String(code ?? 'null')}`;
             this.emit('stopped', { reason });
-            if (prevState === ProcessState.STARTING) settle(err(new Error(reason)));
+            // No-op once start() has settled; otherwise the process closed before it finished starting, including after stop().
+            settle(err(new Error(reason)));
         });
 
         child.stdout?.on('data', (chunk: Buffer | string) => {
@@ -322,7 +322,8 @@ class DcmtkProcess extends EventEmitter<DcmtkProcessEventMap> {
             if (this.config.isStartFailedPredicate?.(text) === true) {
                 this.removeListener('line', onLine);
                 settle(err(new Error(`Process failed to start: ${text}`)));
-                void this.killChild();
+                this.state = ProcessState.STOPPING;
+                void this.killChild().then(result => this.reportKillFailure(result));
             } else if (!matched && this.config.isStartedPredicate?.(text) === true) {
                 matched = true;
                 this.confirmStarted(() => this.removeListener('line', onLine), settle);

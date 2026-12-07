@@ -40,12 +40,19 @@ class FakeDcmrecv extends EventEmitter {
 
     exited = false;
 
-    start(): Promise<{ ok: true; value: undefined } | { ok: false; error: Error }> {
+    async start(): Promise<{ ok: true; value: undefined } | { ok: false; error: Error }> {
+        if (startDelayMs > 0) await delay(startDelayMs);
         const failure = startFailures.shift();
-        if (failure !== undefined) return Promise.resolve({ ok: false, error: failure });
+        if (failure !== undefined) return { ok: false, error: failure };
+        if (hangOnStart.shift() === true) {
+            // Like DcmtkProcess: a start cut short by stop() settles with an error once the process closes.
+            return new Promise(resolve => {
+                this.cutStart = (): void => resolve({ ok: false, error: new Error('Process exited with code null') });
+            });
+        }
         this.started = true;
         if (exitOnStart.shift() === true) this.exited = true;
-        return Promise.resolve({ ok: true, value: undefined });
+        return { ok: true, value: undefined };
     }
 
     /** Simulates dcmrecv exiting on its own, as DcmtkProcess reports it. */
@@ -54,8 +61,11 @@ class FakeDcmrecv extends EventEmitter {
         this.emit('stopped', { reason });
     }
 
+    cutStart: (() => void) | undefined;
+
     stop(): Promise<{ ok: true; value: undefined }> {
         this.stopped = true;
+        this.cutStart?.();
         return Promise.resolve({ ok: true, value: undefined });
     }
 
@@ -82,6 +92,10 @@ let createdFakes: FakeDcmrecv[] = [];
 let startFailures: Error[] = [];
 /** Whether each next fake's process is already gone when start() resolves ok, in order. */
 let exitOnStart: boolean[] = [];
+/** Whether each next fake's start() stays pending until stop() is called, in order. */
+let hangOnStart: boolean[] = [];
+/** How long each fake's start() takes, so spawns can overlap. */
+let startDelayMs = 0;
 
 vi.mock('./Dcmrecv', () => ({
     Dcmrecv: {
@@ -171,6 +185,7 @@ const { workerTempFiles, baseName } = vi.hoisted(() => ({
 
 vi.mock('node:fs/promises', () => ({
     mkdir: vi.fn(() => Promise.resolve(undefined)),
+    mkdtemp: vi.fn((prefix: string) => Promise.resolve(`${prefix}${Math.random().toString(36).slice(2, 8)}`)),
     rename: vi.fn((src: string) => {
         workerTempFiles.delete(baseName(src));
         return Promise.resolve(undefined);
@@ -192,6 +207,8 @@ describe('DicomReceiver', () => {
         createdFakes = [];
         startFailures = [];
         exitOnStart = [];
+        hangOnStart = [];
+        startDelayMs = 0;
         forcedProbePorts = [];
         allocatedPortCounter = 50000;
         connectionHandler = undefined;
@@ -1771,6 +1788,56 @@ describe('DicomReceiver', () => {
             expect(rogue?.stopped).toBe(true);
             expect(receiver.poolStatus.total).toBe(1);
             expect(runningPorts()).not.toContain(rogue?.port);
+            await receiver.stop();
+        });
+
+        it('replaces several workers that die at once without growing past minPoolSize', async () => {
+            const { receiver } = await startReceiver(3);
+            const dead = [...createdFakes];
+            startDelayMs = 30;
+
+            for (const fake of dead) fake.die();
+            await delay(200);
+
+            expect(receiver.poolStatus).toEqual({ idle: 3, busy: 0, total: 3 });
+            expect(createdFakes).toHaveLength(6);
+            expect(runningPorts()).toHaveLength(3);
+            await receiver.stop();
+        });
+
+        it('stop() cuts short a replacement worker that is still starting, and resolves only after discarding it', async () => {
+            const { receiver } = await startReceiver(1);
+            hangOnStart = [true];
+            createdFakes[0]?.die();
+            await delay(50);
+            const starting = createdFakes[1];
+            expect(starting?.cutStart).toBeDefined();
+
+            await receiver.stop();
+
+            expect(starting?.stopped).toBe(true);
+            expect(starting?.disposed).toBe(true);
+            expect(receiver.poolStatus.total).toBe(0);
+        });
+
+        it('drops a connection whose worker dies while its association directory is created', async () => {
+            const { receiver, errors } = await startReceiver(1);
+            const dying = createdFakes[0];
+            vi.mocked(net.createConnection).mockClear();
+            vi.mocked(fsp.mkdir).mockImplementationOnce(() => {
+                dying?.die();
+                return Promise.resolve(undefined);
+            });
+            const received: PoolAssociationReceivedData[] = [];
+            receiver.onAssociationReceived(data => received.push(data));
+            const remote = createMockSocket();
+
+            connectionHandler?.(remote);
+            await delay(50);
+
+            expect(remote.destroy).toHaveBeenCalled();
+            expect(errors).toContainEqual(expect.stringContaining(`worker on port ${String(dying?.port)} was replaced while it was being set up`));
+            expect(vi.mocked(net.createConnection)).not.toHaveBeenCalledWith(expect.objectContaining({ port: dying?.port }));
             await receiver.stop();
         });
     });
