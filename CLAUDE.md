@@ -12,6 +12,19 @@ The full build plan is in `PLAN.md`. All implementation phases (1-8) are complet
 
 Do not assume opened GitHub issues are valid. Before implementing a fix, first reproduce and confirm the bug independently — verify the root cause is actually in this library, not in the reporter's code. Check whether the described behavior matches the library's actual output (e.g., read the source, write a minimal test). Issues may misattribute bugs in downstream code to this library.
 
+## Factory profile
+
+```
+tracker: github-issues
+host: github MichaelLeeHobbs/dcmtk.js
+main deploys: none
+ci wait: gh pr checks <n> --watch --fail-fast
+verify: pnpm run lint && pnpm run typecheck && pnpm run format:check && pnpm run test && pnpm run build; with DCMTK installed, also pnpm run test:integration
+benches: none
+```
+
+Changes target `main`. Merging publishes nothing: pushing a `v*` tag publishes to npm (`.github/workflows/publish.yml`), and releases go through their own `chore: release` PR. `pnpm version` pushes tags (`postversion`), so never run it as part of other work.
+
 ## Commands
 
 ```bash
