@@ -17,7 +17,7 @@ import { LineParser } from '../parsers/LineParser';
 import { resolveBinary } from '../tools/_resolveBinary';
 import { createValidationError } from '../tools/_toolError';
 import { isSafePath, isValidAETitle } from '../patterns';
-import { DcmrecvEvent, DCMRECV_PATTERNS, DCMRECV_FATAL_EVENTS } from '../events/dcmrecv';
+import { DcmrecvEvent, DCMRECV_PATTERNS, DCMRECV_FATAL_EVENTS, CANNOT_START_LISTENER_PATTERN } from '../events/dcmrecv';
 import type {
     AssociationReceivedData,
     AssociationAcknowledgedData,
@@ -49,6 +49,12 @@ interface DcmrecvEventMap {
     FILE_RECEIVED: [FileReceivedData];
     ASSOCIATION_COMPLETE: [AssociationCompleteData];
 }
+
+/**
+ * dcmrecv prints its "listening" line before it binds the port, then prints the
+ * bind failure straight after, so start() waits this long for that failure (#59).
+ */
+const BIND_SETTLE_MS = 200;
 
 // ---------------------------------------------------------------------------
 // Options
@@ -332,6 +338,8 @@ class Dcmrecv extends DcmtkProcess {
             startTimeoutMs: options.startTimeoutMs,
             drainTimeoutMs: options.drainTimeoutMs,
             isStartedPredicate: line => /listening/i.test(line),
+            isStartFailedPredicate: line => CANNOT_START_LISTENER_PATTERN.test(line),
+            startSettleMs: BIND_SETTLE_MS,
         };
 
         return ok(new Dcmrecv(config, parser, options.signal));

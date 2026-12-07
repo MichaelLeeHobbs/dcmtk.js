@@ -142,6 +142,11 @@ Remote SCU ──TCP──► DicomReceiver (:4242)
 - After an association completes, the worker returns to the idle pool — no restart needed
 - Scale-up: after routing a connection, if idle < `minPoolSize` and total < `maxPoolSize`, new workers are spawned
 - Scale-down: after a worker becomes idle, if idle > `minPoolSize + 2`, excess workers are stopped
+- Every worker has its own port. A port is reserved from the moment it is probed until its worker joins the pool, so workers spawned at the same time never share one
+- If dcmrecv cannot bind its port (another process took it), the worker is started again on a fresh port, up to 3 attempts; `start()` fails only if all attempts fail
+- If a worker's dcmrecv exits without the pool stopping it, the pool emits an `error` (`worker on port N exited unexpectedly`) and replaces the worker. An association it held gets `ASSOCIATION_FINALIZED` with `endReason: 'abort'`; files left in its temp folder are reported as in scale-down
+- An association that reaches a worker that has not yet handled one, without the pool routing it there (a peer connecting straight to a worker port), gets an `error`, not an `ASSOCIATION_RECEIVED`, and the worker is replaced, which aborts the association so the peer does not get success responses for files nobody receives. A direct connection to a worker that has already handled an association is not yet detected ([#64](https://github.com/MichaelLeeHobbs/dcmtk.js/issues/64))
+- A connection whose worker dies while the connection is being set up is dropped with an `error`; the sender sees the connection fail and can retry
 
 ### Stopping
 
@@ -264,6 +269,8 @@ myServer.on('connection', socket => {
 ## Dcmrecv
 
 DICOM receiver (C-STORE SCP) using the `dcmrecv` binary. Receives and stores incoming DICOM files.
+
+dcmrecv prints its "listening" line before it binds the port. `start()` therefore resolves 200 ms after that line, and resolves with an error (`cannot start SCP and listen on port N`) if dcmrecv fails to bind in that time, for example because the port is in use. Set `startTimeoutMs` well above 200 ms, since the wait counts against it.
 
 ### Options
 

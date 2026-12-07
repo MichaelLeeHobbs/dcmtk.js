@@ -4,7 +4,8 @@
  * @module utils/fs
  */
 
-import { mkdir, rename, copyFile, unlink, stat, rm, readdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, copyFile, unlink, stat, rm, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Result } from '../types';
 import { ok, err } from '../types';
@@ -22,6 +23,21 @@ async function ensureDirectory(dirPath: string): Promise<Result<void>> {
     } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : String(e);
         return err(new Error(`Failed to create directory ${dirPath}: ${msg}`));
+    }
+}
+
+/**
+ * Creates a new, uniquely named directory in the OS temp folder.
+ *
+ * @param prefix - Start of the directory name; random characters follow it
+ * @returns A Result with the new directory's path
+ */
+async function makeTempDir(prefix: string): Promise<Result<string>> {
+    try {
+        return ok(await mkdtemp(join(tmpdir(), prefix)));
+    } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : String(e);
+        return err(new Error(`Failed to create temp directory: ${msg}`));
     }
 }
 
@@ -96,4 +112,4 @@ async function listDirSafe(dirPath: string): Promise<Result<string[]>> {
     }
 }
 
-export { ensureDirectory, moveFile, statFileSafe, removeDirSafe, listDirSafe };
+export { ensureDirectory, makeTempDir, moveFile, statFileSafe, removeDirSafe, listDirSafe };

@@ -11,7 +11,6 @@
 
 import * as net from 'node:net';
 import * as path from 'node:path';
-import * as os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
@@ -19,7 +18,7 @@ import type { Result } from '../types';
 import { ok, err } from '../types';
 import { isSafePath, isValidAETitle } from '../patterns';
 import { createValidationError } from '../tools/_toolError';
-import { ensureDirectory, moveFile, statFileSafe, removeDirSafe, listDirSafe } from '../utils';
+import { ensureDirectory, makeTempDir, moveFile, statFileSafe, removeDirSafe, listDirSafe } from '../utils';
 import { Dcmrecv } from './Dcmrecv';
 import type { FilenameModeValue, StorageModeValue } from './Dcmrecv';
 import type { AssociationCompleteData } from '../events/dcmrecv';
@@ -50,6 +49,10 @@ const DEFAULT_STOP_TIMEOUT_MS = 60_000;
 /** dcmrecv reports a cut association within milliseconds; this only bounds a hung process. */
 const STOP_ABORT_GRACE_MS = 2_000;
 const MAX_DRAIN_ROUNDS = 1_000;
+/** Probes the OS for a port no worker holds or is starting on; a repeat is rare, so this only bounds the loop. */
+const MAX_PORT_RESERVE_ATTEMPTS = 20;
+/** A port can be taken between the probe and dcmrecv's bind; each attempt uses a fresh port. */
+const MAX_WORKER_SPAWN_ATTEMPTS = 3;
 
 // ---------------------------------------------------------------------------
 // Public interfaces
@@ -700,6 +703,12 @@ class DicomReceiver extends EventEmitter<DicomReceiverEventMap> {
     private readonly resolvedInstanceOpenOptions: DicomOpenOptions;
     private readonly parseInstances: boolean;
     private readonly workers: Map<number, Worker> = new Map();
+    /** Ports a worker is starting on; not yet in `workers`, but no other worker may be given them. */
+    private readonly pendingPorts = new Set<number>();
+    /** Spawns in flight, from the first port probe until the worker joins the pool or is discarded. */
+    private readonly spawning = new Set<Promise<Result<Worker>>>();
+    /** Workers whose dcmrecv is starting; stop() cuts them short. */
+    private readonly startingWorkers = new Set<Worker>();
     private tcpServer: net.Server | undefined;
     private associationCounter = 0;
     private started = false;
@@ -786,11 +795,16 @@ class DicomReceiver extends EventEmitter<DicomReceiverEventMap> {
         // is awaited after the workers have destroyed their associations.
         const proxyClosed = this.closeTcpProxy();
 
+        // A dcmrecv still starting is cut short; its spawn then discards it and removes its temp folder.
+        for (const worker of this.startingWorkers) {
+            void worker.dcmrecv.stop();
+        }
         const stopPromises: Promise<void>[] = [];
         for (const worker of this.workers.values()) {
             stopPromises.push(this.stopWorker(worker));
         }
         await Promise.all(stopPromises);
+        await Promise.all(this.spawning);
         await proxyClosed;
         this.workers.clear();
 
@@ -1000,10 +1014,8 @@ class DicomReceiver extends EventEmitter<DicomReceiverEventMap> {
             this.emit('error', { error: mkdirResult.error });
             return;
         }
-        if (this.stopping) {
-            worker.release();
-            remoteSocket.destroy();
-            await removeDirSafe(associationDir);
+        if (this.stopping || worker.retired) {
+            await this.abandonConnection(worker, remoteSocket, associationDir);
             return;
         }
 
@@ -1017,6 +1029,17 @@ class DicomReceiver extends EventEmitter<DicomReceiverEventMap> {
         this.pipeConnection(worker, remoteSocket);
         void this.replenishPool().catch((e: unknown) => {
             this.emit('error', { error: e instanceof Error ? e : new Error(String(e)) });
+        });
+    }
+
+    /** Drops a connection whose worker was stopped or replaced while its association directory was being created. */
+    private async abandonConnection(worker: Worker, remoteSocket: net.Socket, associationDir: string): Promise<void> {
+        worker.release();
+        remoteSocket.destroy();
+        await removeDirSafe(associationDir);
+        if (this.stopping) return;
+        this.emit('error', {
+            error: new Error(`DicomReceiver: connection dropped because worker on port ${String(worker.port)} was replaced while it was being set up`),
         });
     }
 
@@ -1167,36 +1190,105 @@ class DicomReceiver extends EventEmitter<DicomReceiverEventMap> {
         });
     }
 
-    /** Spawns a single Dcmrecv worker with an ephemeral port. */
-    private async spawnWorker(): Promise<Result<Worker>> {
-        const portResult = await allocatePort();
-        if (!portResult.ok) return portResult;
-        const port = portResult.value;
+    /** Spawns a single Dcmrecv worker, tracked so replenishPool counts it and stop() waits for it. */
+    private spawnWorker(): Promise<Result<Worker>> {
+        const spawn = this.spawnWorkerAttempts();
+        this.spawning.add(spawn);
+        const untrack = (): void => {
+            this.spawning.delete(spawn);
+        };
+        void spawn.then(untrack, untrack);
+        return spawn;
+    }
 
-        const tempDir = path.join(os.tmpdir(), `dcmrecv-pool-${String(port)}-${String(Date.now())}`);
-        const mkdirResult = await ensureDirectory(tempDir);
-        if (!mkdirResult.ok) return mkdirResult;
-
-        const createResult = this.createDcmrecv(port, tempDir);
-        if (!createResult.ok) return createResult;
-
-        const dcmrecv = createResult.value;
-        const worker = new Worker(dcmrecv, port, tempDir);
-
-        this.wireWorkerEvents(worker);
-        const startResult = await dcmrecv.start();
-        if (!startResult.ok) {
-            return err(new Error(`DicomReceiver: worker start failed on port ${String(port)}: ${startResult.error.message}`));
+    /** Starts a worker, moving to a fresh port when dcmrecv cannot start on the one it was given. */
+    private async spawnWorkerAttempts(): Promise<Result<Worker>> {
+        let result: Result<Worker> = err(new Error('DicomReceiver: stopped while a worker was starting'));
+        for (let attempt = 0; attempt < MAX_WORKER_SPAWN_ATTEMPTS && this.started && !this.stopping; attempt++) {
+            const portResult = await this.reserveWorkerPort();
+            if (!portResult.ok) return portResult;
+            try {
+                result = await this.spawnWorkerOnPort(portResult.value);
+            } finally {
+                this.pendingPorts.delete(portResult.value);
+            }
+            if (result.ok) return result;
         }
-        if (this.stopping || !this.started) {
-            await dcmrecv.stop();
-            dcmrecv[Symbol.dispose]();
+        return result;
+    }
+
+    /**
+     * Probes for a free port and reserves it until the spawn finishes. Two
+     * probes running at once can be handed the same port, so a port that a
+     * worker holds or is starting on is never given out again (#59).
+     */
+    private async reserveWorkerPort(): Promise<Result<number>> {
+        for (let attempt = 0; attempt < MAX_PORT_RESERVE_ATTEMPTS; attempt++) {
+            const portResult = await allocatePort();
+            if (!portResult.ok) return portResult;
+            const port = portResult.value;
+            if (this.workers.has(port) || this.pendingPorts.has(port)) continue;
+            this.pendingPorts.add(port);
+            return portResult;
+        }
+        return err(new Error(`DicomReceiver: no free worker port after ${String(MAX_PORT_RESERVE_ATTEMPTS)} probes`));
+    }
+
+    /** Starts a worker on a reserved port and adds it to the pool. */
+    private async spawnWorkerOnPort(port: number): Promise<Result<Worker>> {
+        const tempDirResult = await makeTempDir(`dcmrecv-pool-${String(port)}-`);
+        if (!tempDirResult.ok) return tempDirResult;
+        const tempDir = tempDirResult.value;
+
+        const createResult =
+            this.stopping || !this.started ? err(new Error('DicomReceiver: stopped while a worker was starting')) : this.createDcmrecv(port, tempDir);
+        if (!createResult.ok) {
             await removeDirSafe(tempDir);
-            return err(new Error('DicomReceiver: stopped while a worker was starting'));
+            return createResult;
+        }
+
+        const worker = new Worker(createResult.value, port, tempDir);
+        this.wireWorkerEvents(worker);
+        this.startingWorkers.add(worker);
+        const startResult = await worker.dcmrecv.start();
+        this.startingWorkers.delete(worker);
+        const refusal = startResult.ok ? this.refuseStartedWorker(worker) : `worker start failed on port ${String(port)}: ${startResult.error.message}`;
+        if (refusal !== undefined) {
+            await this.discardWorker(worker);
+            return err(new Error(`DicomReceiver: ${refusal}`));
         }
 
         this.workers.set(port, worker);
         return ok(worker);
+    }
+
+    /** Why a worker whose dcmrecv just started must not join the pool, or undefined when it may. */
+    private refuseStartedWorker(worker: Worker): string | undefined {
+        if (this.stopping || !this.started) return 'stopped while a worker was starting';
+        if (!worker.dcmrecv.isRunning) return `worker on port ${String(worker.port)} exited right after it started`;
+        if (this.workers.has(worker.port)) return `port ${String(worker.port)} already has a worker`;
+        return undefined;
+    }
+
+    /** Stops and removes a worker that never joined the pool; nothing was routed to it. */
+    private async discardWorker(worker: Worker): Promise<void> {
+        worker.retire();
+        await worker.dcmrecv.stop();
+        worker.dcmrecv[Symbol.dispose]();
+        await removeDirSafe(worker.tempDir);
+    }
+
+    /**
+     * Replaces a pooled worker that can no longer be trusted: stops it, which
+     * aborts any association it holds and hands over its files, then refills
+     * the pool.
+     */
+    private replaceWorker(worker: Worker): void {
+        void this.stopWorker(worker)
+            .then(() => this.replenishPool())
+            .catch((e: unknown) => {
+                this.emit('error', { error: e instanceof Error ? e : new Error(String(e)) });
+            });
     }
 
     /** Stops a single worker once, however many callers (stop, scale-down) ask. */
@@ -1222,7 +1314,7 @@ class DicomReceiver extends EventEmitter<DicomReceiverEventMap> {
         if (settled) {
             await removeDirSafe(worker.tempDir);
         }
-        this.workers.delete(worker.port);
+        if (this.workers.get(worker.port) === worker) this.workers.delete(worker.port);
     }
 
     /**
@@ -1339,12 +1431,28 @@ class DicomReceiver extends EventEmitter<DicomReceiverEventMap> {
         return false;
     }
 
+    /**
+     * Workers that can take connections now or soon: routable workers plus
+     * spawns in flight. Retired workers are on their way out and do not count,
+     * or replacing several dead workers at once would spawn for each other (#59).
+     */
+    private get usableCounts(): { readonly idle: number; readonly total: number } {
+        let idle = this.spawning.size;
+        let total = this.spawning.size;
+        for (const w of this.workers.values()) {
+            if (w.retired) continue;
+            total++;
+            if (w.state === 'idle') idle++;
+        }
+        return { idle, total };
+    }
+
     /** Pre-emptively spawns workers to keep idle count >= minPoolSize. */
     private async replenishPool(): Promise<void> {
         if (this.stopping || !this.started) return;
-        const status = this.poolStatus;
-        const needed = this.minPoolSize - status.idle;
-        const capacity = this.maxPoolSize - status.total;
+        const counts = this.usableCounts;
+        const needed = this.minPoolSize - counts.idle;
+        const capacity = this.maxPoolSize - counts.total;
         const toSpawn = Math.min(needed, capacity);
 
         if (toSpawn <= 0) return;
@@ -1392,6 +1500,21 @@ class DicomReceiver extends EventEmitter<DicomReceiverEventMap> {
         this.wireEchoRequest(worker);
         this.wireRefusingAssociation(worker);
         this.wireOutputCapture(worker);
+        this.wireWorkerExit(worker);
+    }
+
+    /** Replaces a pooled worker whose dcmrecv exits without the pool stopping it. */
+    private wireWorkerExit(worker: Worker): void {
+        worker.dcmrecv.on('stopped', ({ reason }: { reason: string }) => {
+            if (!this.isPooled(worker)) return;
+            // A worker keeps its last association's context after finalizing; only an unfinished one belongs in the report.
+            const ctx = worker.finalized ? undefined : worker.context;
+            this.emit('error', {
+                error: new Error(`DicomReceiver: worker on port ${String(worker.port)} exited unexpectedly (${reason}); replacing it`),
+                ...(ctx !== undefined ? { associationId: ctx.associationId, associationDir: ctx.associationDir } : {}),
+            });
+            this.replaceWorker(worker);
+        });
     }
 
     /** Wires FILE_RECEIVED from dcmrecv worker — captures context synchronously. */
@@ -1621,11 +1744,17 @@ class DicomReceiver extends EventEmitter<DicomReceiverEventMap> {
             // new association's RECEIVED arrives, so only strays are filtered.
             if (worker.finalized) return;
 
+            const ctx = worker.context;
+            if (ctx === undefined) {
+                this.rejectUnroutedAssociation(worker, data);
+                return;
+            }
+
             // Record the hand-off so cleanup knows a consumer engaged with this
             // association (and therefore owns its directory cleanup).
             worker.markAssociationReceived({ callingAE: data.callingAE, calledAE: data.calledAE, source: data.source });
             this.emit('ASSOCIATION_RECEIVED', {
-                associationId: worker.context?.associationId ?? '',
+                associationId: ctx.associationId,
                 callingAE: data.callingAE,
                 calledAE: data.calledAE,
                 source: data.source,
@@ -1633,22 +1762,45 @@ class DicomReceiver extends EventEmitter<DicomReceiverEventMap> {
         });
     }
 
-    /** Bubbles C_STORE_REQUEST from dcmrecv worker. */
+    /**
+     * dcmrecv took an association the pool never routed to it, such as a peer
+     * connecting straight to the worker port. No association directory exists
+     * for its files, so instead of acknowledging stores nobody receives, the
+     * worker is replaced, which aborts the association and tells the peer.
+     * Detected only before a worker's first association (#64).
+     */
+    private rejectUnroutedAssociation(worker: Worker, peer: AssociationPeer): void {
+        this.emit('error', {
+            error: new Error(
+                `DicomReceiver: worker on port ${String(worker.port)} received an association the pool did not route to it; aborting it and replacing the worker`
+            ),
+            callingAE: peer.callingAE,
+            calledAE: peer.calledAE,
+            source: peer.source,
+        });
+        if (this.isPooled(worker)) this.replaceWorker(worker);
+    }
+
+    /** Whether the worker is the pool's live worker for its port: not being stopped, and the pool is not stopping. */
+    private isPooled(worker: Worker): boolean {
+        return !worker.retired && !this.stopping && this.workers.get(worker.port) === worker;
+    }
+
+    /** Bubbles C_STORE_REQUEST from dcmrecv worker; an unrouted association was already reported. */
     private wireCStoreRequest(worker: Worker): void {
         worker.dcmrecv.onEvent('C_STORE_REQUEST', (data: { raw: string }) => {
-            this.emit('C_STORE_REQUEST', {
-                associationId: worker.context?.associationId ?? '',
-                raw: data.raw,
-            });
+            const ctx = worker.context;
+            if (ctx === undefined) return;
+            this.emit('C_STORE_REQUEST', { associationId: ctx.associationId, raw: data.raw });
         });
     }
 
-    /** Bubbles ECHO_REQUEST from dcmrecv worker. */
+    /** Bubbles ECHO_REQUEST from dcmrecv worker; an unrouted association was already reported. */
     private wireEchoRequest(worker: Worker): void {
         worker.dcmrecv.onEvent('ECHO_REQUEST', () => {
-            this.emit('ECHO_REQUEST', {
-                associationId: worker.context?.associationId ?? '',
-            });
+            const ctx = worker.context;
+            if (ctx === undefined) return;
+            this.emit('ECHO_REQUEST', { associationId: ctx.associationId });
         });
     }
 

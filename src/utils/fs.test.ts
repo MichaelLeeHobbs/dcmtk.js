@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { join } from 'node:path';
-import { ensureDirectory, moveFile, statFileSafe, removeDirSafe, listDirSafe } from './fs';
+import { ensureDirectory, makeTempDir, moveFile, statFileSafe, removeDirSafe, listDirSafe } from './fs';
 
 vi.mock('node:fs/promises', () => ({
     mkdir: vi.fn(),
+    mkdtemp: vi.fn(),
     rename: vi.fn(),
     copyFile: vi.fn(),
     unlink: vi.fn(),
@@ -12,7 +13,8 @@ vi.mock('node:fs/promises', () => ({
     readdir: vi.fn(),
 }));
 
-import { mkdir, rename, copyFile, unlink, stat, rm, readdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, copyFile, unlink, stat, rm, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import type { Stats } from 'node:fs';
 
 const mockedMkdir = vi.mocked(mkdir);
@@ -31,6 +33,29 @@ beforeEach(() => {
     mockedUnlink.mockResolvedValue(undefined);
     mockedStat.mockResolvedValue({ size: 1024 } as Stats);
     mockedRm.mockResolvedValue(undefined);
+});
+
+describe('makeTempDir', () => {
+    it('creates a uniquely named directory in the OS temp folder', async () => {
+        vi.mocked(mkdtemp).mockResolvedValue(join(tmpdir(), 'pool-abc123'));
+        const result = await makeTempDir('pool-');
+        expect(result).toEqual({ ok: true, value: join(tmpdir(), 'pool-abc123') });
+        expect(mkdtemp).toHaveBeenCalledWith(join(tmpdir(), 'pool-'));
+    });
+
+    it('returns an error when the directory cannot be created', async () => {
+        vi.mocked(mkdtemp).mockRejectedValue(new Error('EACCES'));
+        const result = await makeTempDir('pool-');
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.error.message).toBe('Failed to create temp directory: EACCES');
+    });
+
+    it('wraps a non-Error throw', async () => {
+        vi.mocked(mkdtemp).mockRejectedValue('boom');
+        const result = await makeTempDir('pool-');
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.error.message).toBe('Failed to create temp directory: boom');
+    });
 });
 
 describe('ensureDirectory', () => {

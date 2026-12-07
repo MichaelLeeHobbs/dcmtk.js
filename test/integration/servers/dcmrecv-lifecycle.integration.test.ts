@@ -57,7 +57,7 @@ describe.skipIf(!dcmtkAvailable)('Dcmrecv lifecycle integration', () => {
         });
     });
 
-    it('reports error when port is in use', async () => {
+    it('fails start() when the port is in use, though dcmrecv printed its listening line (#59)', async () => {
         tempDir = await createTempDir('dcmrecv-port-');
         const port = await getAvailablePort();
 
@@ -70,17 +70,20 @@ describe.skipIf(!dcmtkAvailable)('Dcmrecv lifecycle integration', () => {
         const startResult = await server1.start();
         expect(startResult.ok).toBe(true);
 
-        // Try second server on same port — dcmrecv may or may not fail
-        // depending on OS socket options (SO_REUSEADDR). We just verify
-        // that start() resolves without hanging regardless of outcome.
         const result2 = Dcmrecv.create({ port, outputDirectory: tempDir, startTimeoutMs: 5_000 });
         if (!result2.ok) return;
         const server2 = result2.value;
         servers.push(server2);
+        const lines: string[] = [];
+        server2.on('line', ({ text }) => lines.push(text));
 
         const start2Result = await server2.start();
-        // Accept either outcome — the important thing is it doesn't hang
-        expect(typeof start2Result.ok).toBe('boolean');
+
+        expect(lines.some(line => /listening/i.test(line))).toBe(true);
+        expect(start2Result.ok).toBe(false);
+        if (!start2Result.ok) expect(start2Result.error.message).toMatch(/cannot start SCP and listen on port/);
+        expect(server2.isRunning).toBe(false);
+        expect(server1.isRunning).toBe(true);
     });
 
     it('stop is idempotent', async () => {

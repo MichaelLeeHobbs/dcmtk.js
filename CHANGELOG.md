@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`DicomReceiver` no longer drops a whole association because two workers got the same port** ([#59](https://github.com/MichaelLeeHobbs/dcmtk.js/issues/59)). Workers spawned at the same time could be handed the same ephemeral port; the worker that lost the bind died, replaced the live one in the pool, and the next association reached an untracked dcmrecv, so it emitted `ASSOCIATION_RECEIVED` with an empty `associationId` and dropped every file while the sender got success responses. Ports are now reserved until their worker joins the pool, a port that already has a worker is never overwritten, a worker that cannot bind is started again on a fresh port, and a worker whose dcmrecv exits on its own emits an `error` and is replaced. Replacing several dead workers at once no longer grows the pool past `minPoolSize`, and `stop()` waits for workers still starting and stops them.
+- **`Dcmrecv.start()` fails when dcmrecv cannot bind its port.** dcmrecv prints its "listening" line before it binds, so `start()` resolved ok and the process then exited with "Address in use". `start()` now waits 200 ms after that line and resolves with an error if dcmrecv reports the bind failure or exits.
+
+### Changed
+
+- `Dcmrecv.start()`, and so `DicomReceiver.start()` and each new pool worker, takes 200 ms longer, and that wait counts against `startTimeoutMs`: a `startTimeoutMs` of 200 ms or less now always times out.
+- `DicomReceiver` no longer emits `ASSOCIATION_RECEIVED`, `C_STORE_REQUEST` or `ECHO_REQUEST` with an empty `associationId`. An association the pool did not route to a worker that has not yet handled one gets an `error` instead, and the worker is replaced, which aborts the association. The same case on a worker that has handled an association is tracked in [#64](https://github.com/MichaelLeeHobbs/dcmtk.js/issues/64).
+- A `DcmtkProcess` whose process closes before `start()` settles, including after `stop()`, now fails `start()` at once instead of at `startTimeoutMs`.
+- Worker temp folders are created with `mkdtemp`, so their names end in random characters instead of a timestamp.
+- `DcmtkProcessConfig` has two new optional fields, `isStartFailedPredicate` and `startSettleMs`.
+
 ## [1.0.0-rc.9] - 2026-11-27
 
 ### Fixed

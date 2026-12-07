@@ -48,6 +48,19 @@ interface DcmtkProcessConfig {
      * If not provided, start() resolves immediately after spawn.
      */
     readonly isStartedPredicate?: ((line: string) => boolean) | undefined;
+    /**
+     * Returns `true` for an output line that means start-up failed, such as a
+     * port already in use. start() resolves with an error when it matches.
+     * Checked only alongside `isStartedPredicate`.
+     */
+    readonly isStartFailedPredicate?: ((line: string) => boolean) | undefined;
+    /**
+     * After `isStartedPredicate` matches, how long the process must stay up
+     * without a start-failure line before start() resolves ok, in
+     * milliseconds. For binaries that print their started line before the
+     * step that can still fail. Default 0.
+     */
+    readonly startSettleMs?: number | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -271,12 +284,12 @@ class DcmtkProcess extends EventEmitter<DcmtkProcessEventMap> {
         });
 
         child.on('close', (code: number | null) => {
-            const prevState = this.state;
             this.state = ProcessState.STOPPED;
             this.child = null;
             const reason = `Process exited with code ${String(code ?? 'null')}`;
             this.emit('stopped', { reason });
-            if (prevState === ProcessState.STARTING) settle(err(new Error(reason)));
+            // No-op once start() has settled; otherwise the process closed before it finished starting, including after stop().
+            settle(err(new Error(reason)));
         });
 
         child.stdout?.on('data', (chunk: Buffer | string) => {
@@ -300,18 +313,44 @@ class DcmtkProcess extends EventEmitter<DcmtkProcessEventMap> {
     }
 
     /**
-     * Wires a line listener that resolves start() when the predicate matches.
+     * Wires a line listener that resolves start() when the started predicate
+     * matches, or fails it when the start-failure predicate does.
      */
     private wireStartedPredicate(settle: (result: Result<void>) => void): void {
+        let matched = false;
         const onLine = ({ text }: { readonly source: LineSource; readonly text: string }): void => {
-            if (this.config.isStartedPredicate?.(text)) {
+            if (this.config.isStartFailedPredicate?.(text) === true) {
                 this.removeListener('line', onLine);
-                this.state = ProcessState.RUNNING;
-                this.emit('started');
-                settle(ok(undefined));
+                settle(err(new Error(`Process failed to start: ${text}`)));
+                this.state = ProcessState.STOPPING;
+                void this.killChild().then(result => this.reportKillFailure(result));
+            } else if (!matched && this.config.isStartedPredicate?.(text) === true) {
+                matched = true;
+                this.confirmStarted(() => this.removeListener('line', onLine), settle);
             }
         };
         this.on('line', onLine);
+    }
+
+    /** Resolves start() ok once the process has stayed up for `startSettleMs` after its started line. */
+    private confirmStarted(detach: () => void, settle: (result: Result<void>) => void): void {
+        const finish = (): void => {
+            detach();
+            if (this.state !== ProcessState.STARTING) {
+                settle(err(new Error(`Process stopped before it finished starting (state "${this.state}")`)));
+                return;
+            }
+            this.state = ProcessState.RUNNING;
+            this.emit('started');
+            settle(ok(undefined));
+        };
+        const settleMs = this.config.startSettleMs ?? 0;
+        if (settleMs <= 0) {
+            finish();
+            return;
+        }
+        // setImmediate runs after the poll phase, so output the process wrote during the wait is parsed first.
+        setTimeout(() => setImmediate(finish), settleMs);
     }
 
     private handleData(source: LineSource, chunk: Buffer | string): void {

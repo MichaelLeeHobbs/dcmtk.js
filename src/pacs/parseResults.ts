@@ -7,13 +7,13 @@
  * @module pacs/parseResults
  */
 
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { stderr, tryCatch } from 'stderr-lib';
+import { stderr } from 'stderr-lib';
 
 import type { Result } from '../types';
 import { ok, err } from '../types';
+import { makeTempDir } from '../utils/fs';
 import { dicom2json } from '../tools/dicom2json';
 import { DicomDataset } from '../dicom/DicomDataset';
 
@@ -25,11 +25,8 @@ const MAX_RESPONSE_FILES = 10_000;
  *
  * @returns A Result containing the temp directory path
  */
-async function createTempDir(): Promise<Result<string>> {
-    return tryCatch(
-        () => mkdtemp(join(tmpdir(), 'dcmtk-pacs-')),
-        e => new Error(`Failed to create temp directory: ${e.message}`)
-    );
+function createTempDir(): Promise<Result<string>> {
+    return makeTempDir('dcmtk-pacs-');
 }
 
 /**
