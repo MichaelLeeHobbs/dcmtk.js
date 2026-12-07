@@ -93,6 +93,9 @@ interface AssociationCompleteData {
 // Regex patterns for dcmrecv verbose output
 // ---------------------------------------------------------------------------
 
+/** dcmrecv could not bind its port, e.g. "cannot start SCP and listen on port 104: ... Address in use". */
+const CANNOT_START_LISTENER_PATTERN = /cannot (?:start SCP and )?listen on port/i;
+
 /** Event patterns for parsing dcmrecv verbose output. */
 const DCMRECV_PATTERNS: readonly EventPattern[] = [
     {
@@ -147,7 +150,7 @@ const DCMRECV_PATTERNS: readonly EventPattern[] = [
     },
     {
         event: DcmrecvEvent.CANNOT_START_LISTENER,
-        pattern: /cannot (?:start SCP and )?listen on port/i,
+        pattern: CANNOT_START_LISTENER_PATTERN,
         processor: (match): CannotStartListenerData => ({
             message: match[0] ?? '',
         }),
@@ -164,7 +167,7 @@ const DCMRECV_PATTERNS: readonly EventPattern[] = [
 /** Events that indicate fatal errors (process should be stopped). */
 const DCMRECV_FATAL_EVENTS: ReadonlySet<string> = new Set([DcmrecvEvent.CANNOT_START_LISTENER]);
 
-export { DcmrecvEvent, DCMRECV_PATTERNS, DCMRECV_FATAL_EVENTS };
+export { DcmrecvEvent, DCMRECV_PATTERNS, DCMRECV_FATAL_EVENTS, CANNOT_START_LISTENER_PATTERN };
 export type {
     DcmrecvEventValue,
     AssociationReceivedData,

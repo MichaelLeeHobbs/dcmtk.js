@@ -124,6 +124,91 @@ describe('DcmtkProcess', () => {
         });
     });
 
+    // dcmrecv prints its "listening" line before it binds, then the bind failure (#59).
+    describe('isStartFailedPredicate and startSettleMs', () => {
+        const ready = { isStartedPredicate: (line: string) => line.includes('READY'), isStartFailedPredicate: (line: string) => line.includes('BIND FAILED') };
+
+        it('fails start() on a failure line printed straight after the started line', async () => {
+            const proc = createProcess({
+                binary: process.execPath,
+                args: ['-e', 'console.log("READY");setTimeout(()=>console.log("BIND FAILED"),20);setTimeout(()=>{},5000)'],
+                ...ready,
+                startSettleMs: 500,
+                startTimeoutMs: 5000,
+            });
+
+            const result = await proc.start();
+
+            expect(result.ok).toBe(false);
+            if (!result.ok) expect(result.error.message).toBe('Process failed to start: BIND FAILED');
+            expect(proc.isRunning).toBe(false);
+        });
+
+        it('fails start() on a failure line before any started line', async () => {
+            const proc = createProcess({
+                binary: process.execPath,
+                args: ['-e', 'console.log("BIND FAILED");setTimeout(()=>{},5000)'],
+                ...ready,
+                startTimeoutMs: 5000,
+            });
+
+            const result = await proc.start();
+
+            expect(result.ok).toBe(false);
+        });
+
+        it('fails start() when the process exits during the settle window', async () => {
+            const proc = createProcess({
+                binary: process.execPath,
+                args: ['-e', 'console.log("READY");setTimeout(()=>process.exit(3),20)'],
+                ...ready,
+                startSettleMs: 1000,
+                startTimeoutMs: 5000,
+            });
+
+            const result = await proc.start();
+
+            expect(result.ok).toBe(false);
+            if (!result.ok) expect(result.error.message).toBe('Process exited with code 3');
+        });
+
+        it('fails start() when stop() is called during the settle window', async () => {
+            const proc = createProcess({
+                binary: process.execPath,
+                args: ['-e', 'console.log("READY");setTimeout(()=>{},5000)'],
+                ...ready,
+                startSettleMs: 300,
+                startTimeoutMs: 5000,
+            });
+            proc.once('line', () => void proc.stop());
+
+            const result = await proc.start();
+
+            expect(result.ok).toBe(false);
+            expect(proc.isRunning).toBe(false);
+        });
+
+        it('resolves ok only after the process has stayed up for startSettleMs', async () => {
+            const proc = createProcess({
+                binary: process.execPath,
+                args: ['-e', 'console.log("READY");setTimeout(()=>{},5000)'],
+                ...ready,
+                startSettleMs: 300,
+                startTimeoutMs: 5000,
+            });
+            let readyAt = 0;
+            proc.once('line', () => {
+                readyAt = Date.now();
+            });
+
+            const result = await proc.start();
+
+            expect(result.ok).toBe(true);
+            expect(proc.isRunning).toBe(true);
+            expect(Date.now() - readyAt).toBeGreaterThanOrEqual(290);
+        });
+    });
+
     describe('event emission', () => {
         it('emits "started" event on successful start', async () => {
             const proc = createProcess({
